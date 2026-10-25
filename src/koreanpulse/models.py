@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 
 class Article(BaseModel):
@@ -92,8 +92,10 @@ class Filing(BaseModel):
     holding_pct: Optional[float] = Field(
         default=None,
         description=(
-            "Reporter's current holding percentage from DART majorstock.json "
-            "(대량보유상황보고, `stkrt`). Paid-tier enrichment on "
+            "Holding percentage from DART majorstock.json (대량보유상황보고, "
+            "`stkrt`): the value reported in this filing when its receipt "
+            "number is in majorstock, otherwise the reporter's latest report "
+            "(compare `holder_reporter_ko`). Paid-tier enrichment on "
             "monitor_activist_investors / monitor_foreign_holders rows only; "
             "None when not looked up or no reporter match was found."
         ),
@@ -148,6 +150,19 @@ class Filing(BaseModel):
             "match was found — a wrong link is worse than no link."
         ),
     )
+
+
+    @model_serializer(mode="wrap")
+    def _omit_none(self, handler):  # type: ignore[no-untyped-def]
+        """Serialize without keys whose value is None.
+
+        Most optional fields (summary, holding %, correction link, fetch
+        time, raw url ...) are None on most rows; sending `"x": null` for each
+        costs LLM tokens on every filing (about a third of a typical row).
+        Absent key == None for every consumer: all of them are optional with
+        a None default, so `model_validate` round-trips (cache) unchanged.
+        """
+        return {k: v for k, v in handler(self).items() if v is not None}
 
 
 class ActivistFiling(Filing):
