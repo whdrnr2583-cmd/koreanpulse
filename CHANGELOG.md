@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Fixed (independent review, 2026-10-25)
+
+- **No false `INCOMPLETE SCAN`.** An ordinary page boundary (an unfiltered
+  `track_korean_filings` with more rows than `limit`, or an allowlist scan
+  that stopped because it already had a full page of matches) was reported
+  as "INCOMPLETE SCAN ... the absence of a match is not conclusive". The note
+  now appears only when a filtered scan actually stopped at
+  `KOREANPULSE_MAX_SCAN_PAGES` with too few matches; more pages are reported
+  as `next_page` as before. A query already scoped to one company is no
+  longer told to "pass `company_corp_code`".
+- **Bursts of DART requests queue instead of failing.** The token bucket
+  polled by every waiter let a burst beyond ~15 requests fail with a raw
+  `ThrottleTimeout` (a 10-company `since` batch whose companies each needed
+  several pages lost 8 of 10 companies). Token acquisition is now FIFO behind
+  one lock; requests still run at most 5/s. A saturated limiter surfaces as
+  `DartError`.
+- **DART key out of tracebacks.** FastMCP logs a failed tool call with its
+  traceback; the wrapped `httpx.HTTPStatusError` was chained as the cause and
+  printed the request URL, `crtfc_key` included, on any DART 4xx (list,
+  majorstock, corpCode). The DART errors are now raised without the chained
+  httpx exception.
+- `holding_pct` description now says which majorstock row it comes from.
+
 ### Changed (performance and output size, 2026-10-21)
 
 Measured with a fake DART (httpx MockTransport, 0.3 s latency per request,

@@ -94,16 +94,18 @@ async def _download_corp_code() -> bytes:
         # raw f"{exc}" here would leak DART_API_KEY into the MCP tool error
         # text on any non-2xx response. Mirror dart.py's pattern: only the
         # status code, never the exception object itself.
+        # `from None`: the chained exception would still print that URL in
+        # the traceback FastMCP logs for a failed tool call.
         raise CorpCodeError(
             f"corp_code index download failed: HTTP {exc.response.status_code}"
-        ) from exc
+        ) from None
     except (httpx.HTTPError, httpx.TimeoutException) as exc:
         # Other httpx errors (connect/read/pool timeouts, transport errors)
         # don't carry the request URL in their message, so the exception
         # type name is safe to surface without risking a key leak.
         raise CorpCodeError(
             f"corp_code index download failed: {type(exc).__name__}"
-        ) from exc
+        ) from None
 
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as zf:

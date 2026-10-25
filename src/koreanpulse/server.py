@@ -320,6 +320,11 @@ class _Scan:
     examined: int             # rows actually inspected
     exhausted: bool           # True when every DART row in the window was inspected
     more: bool = False        # True when more matches exist beyond `rows`
+    # True only when a filtered scan gave up at KOREANPULSE_MAX_SCAN_PAGES with
+    # rows left unread and too few matches. An ordinary page boundary (more
+    # rows exist, but this page is full) is `more`, not `capped`: only a
+    # capped scan makes "no match" inconclusive.
+    capped: bool = False
 
 
 async def _list_page(
@@ -427,17 +432,23 @@ async def _scan_filings(
     return _Scan(
         matches[start:start + limit], total, examined, exhausted,
         more=len(matches) > page * limit,
+        capped=not exhausted and len(matches) < want,
     )
 
 
-def _scan_notes(scan: _Scan, *, what: str, bgn: date, end: date, page: int, hint: str) -> list[str]:
-    """Human/LLM-readable caveats for a scan: empty, cut short, or truncated."""
+def _scan_notes(
+    scan: _Scan, *, what: str, bgn: date, end: date, page: int, hint: str, scoped: bool = False
+) -> list[str]:
+    """Human/LLM-readable caveats for a scan: empty, cut short, or truncated.
+    `scoped` = the query was already limited to one company."""
     notes: list[str] = []
-    if not scan.exhausted and scan.rows is not None and scan.total is not None and scan.examined < scan.total:
+    if scan.capped:
+        of_total = f" of {scan.total}" if scan.total is not None else ""
         notes.append(
-            f"INCOMPLETE SCAN: inspected the newest {scan.examined} of {scan.total} DART filings in "
+            f"INCOMPLETE SCAN: inspected the newest {scan.examined}{of_total} DART filings in "
             f"{bgn}..{end} (KST) before hitting the scan cap, so older filings were not checked and "
-            f"the absence of a match is not conclusive. Narrow `days` or pass `company_corp_code`."
+            f"the absence of a match is not conclusive. Narrow `days`"
+            + ("." if scoped else " or pass `company_corp_code`.")
         )
     if scan.more:
         notes.append(f"More {what} exist beyond this page; call again with page={page + 1}.")
@@ -655,7 +666,7 @@ Args:
                 notes.append(
                     f"{code}: more filings exist beyond the {limit} returned; pass page={page + 1}."
                 )
-            if not res.exhausted and res.total is not None and res.examined < res.total and predicate:
+            if res.capped:
                 notes.append(
                     f"{code}: INCOMPLETE SCAN ({res.examined} of {res.total} filings inspected)."
                 )
@@ -687,7 +698,8 @@ Args:
             filings.sort(key=lambda f: f.filed_at, reverse=True)
         errors = []
         notes.extend(
-            _scan_notes(scan, what="filings", bgn=bgn_de, end=end_de, page=page, hint=empty_hint)
+            _scan_notes(scan, what="filings", bgn=bgn_de, end=end_de, page=page, hint=empty_hint,
+                        scoped=company_corp_code is not None)
         )
 
     if translate or summarize:
@@ -1000,8 +1012,10 @@ Args:
         bgn=bgn_de, end=end_de, page=page,
         hint=(
             "That means no allowlisted activist filed in the window, not that nobody did. "
-            "Widen `days` (max 60) or pass `company_corp_code`."
-        ) if activist_only else "Widen `days` (max 60) or pass `company_corp_code`.",
+            if activist_only else ""
+        ) + ("Widen `days` (max 60)." if company_corp_code else
+             "Widen `days` (max 60) or pass `company_corp_code`."),
+        scoped=company_corp_code is not None,
     )
     if not activist_only and enriched and not any(a.is_likely_activist for a in enriched):
         notes.append(
@@ -1120,8 +1134,10 @@ Args:
         hint=(
             "That means no allowlisted holder filed in the window"
             + (f" with origin={origin_filter!r}" if origin_filter else "")
-            + ", not that nobody did. Widen `days` (max 60) or pass `company_corp_code`."
+            + ", not that nobody did. Widen `days` (max 60)"
+            + ("." if company_corp_code else " or pass `company_corp_code`.")
         ),
+        scoped=company_corp_code is not None,
     )
 
     if enrich_holdings and enriched:

@@ -92,8 +92,10 @@ class Filing(BaseModel):
     holding_pct: Optional[float] = Field(
         default=None,
         description=(
-            "Reporter's current holding percentage from DART majorstock.json "
-            "(대량보유상황보고, `stkrt`). Paid-tier enrichment on "
+            "Holding percentage from DART majorstock.json (대량보유상황보고, "
+            "`stkrt`): the value reported in this filing when its receipt "
+            "number is in majorstock, otherwise the reporter's latest report "
+            "(compare `holder_reporter_ko`). Paid-tier enrichment on "
             "monitor_activist_investors / monitor_foreign_holders rows only; "
             "None when not looked up or no reporter match was found."
         ),

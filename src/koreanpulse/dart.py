@@ -41,7 +41,7 @@ from typing import Optional
 
 import httpx
 
-from agentprod import Throttle, retry_async
+from agentprod import Throttle, ThrottleTimeout, retry_async
 
 from koreanpulse.cache import Cache, NullCache, cache_key
 from koreanpulse.models import Filing
@@ -147,6 +147,27 @@ def _read_daily_quota() -> int:
 # Module-level throttle — single bucket per process / app key.
 # 5 req/s burst cap matches DART's empirical per-key burst tolerance.
 _throttle = Throttle(capacity=5, refill_per_sec=5, jitter_ms=(10, 50))
+_THROTTLE_TIMEOUT_SECONDS = 2.0
+
+# FIFO queue in front of the throttle. The token bucket is not a queue:
+# every waiter polls it until its own timeout, so a burst larger than
+# capacity + refill x timeout (15 requests at 5/5/2 s) failed outright with a
+# raw ThrottleTimeout - a 10-company batch scan lost 8 of 10 companies - and
+# even a smaller burst could starve one unlucky waiter. Token acquisition is
+# now serialized behind an asyncio.Lock (FIFO): only one request polls the
+# bucket at a time and waits at most ~1/refill seconds; the others queue
+# without a timeout. The HTTP requests themselves still run concurrently.
+_acquire_lock: Optional[asyncio.Lock] = None
+_acquire_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _throttle_queue() -> asyncio.Lock:
+    global _acquire_lock, _acquire_lock_loop
+    loop = asyncio.get_running_loop()
+    if _acquire_lock is None or _acquire_lock_loop is not loop:
+        _acquire_lock = asyncio.Lock()
+        _acquire_lock_loop = loop
+    return _acquire_lock
 
 
 # ── Daily counter (KST midnight reset) ─────────────────────────────────────
@@ -255,7 +276,15 @@ async def _get_json(
 
         async def _call() -> httpx.Response:
             await _bump_daily_counter(1)
-            await _throttle.acquire(timeout=2.0, label=f"dart:{endpoint}")
+            async with _throttle_queue():
+                try:
+                    await _throttle.acquire(
+                        timeout=_THROTTLE_TIMEOUT_SECONDS, label=f"dart:{endpoint}"
+                    )
+                except ThrottleTimeout:
+                    raise DartError(
+                        f"DART {endpoint}: local rate limiter is saturated; retry shortly."
+                    ) from None
             resp = await client.get(f"{DART_API_BASE}/{endpoint}", params=params)
             if resp.status_code == 429 or resp.status_code >= 500:
                 raise _TransientHttpStatus(resp)
@@ -269,17 +298,20 @@ async def _get_json(
                 is_retryable_fn=_is_transient,
             )
             resp.raise_for_status()
+        # `from None`, not `from exc`: FastMCP logs a failed tool call with its
+        # full traceback, and a chained httpx.HTTPStatusError prints the
+        # request URL - `crtfc_key` included - into the client's log file.
         except (_TransientHttpStatus, httpx.HTTPStatusError) as exc:
             code = exc.response.status_code
             raise DartError(
                 f"DART {endpoint} returned HTTP {code}. "
                 f"This usually means DART is rate-limiting or in maintenance; "
                 f"retry shortly."
-            ) from exc
+            ) from None
         except (httpx.HTTPError, httpx.TimeoutException) as exc:
             raise DartError(
                 f"DART {endpoint} request failed after retries: {type(exc).__name__}"
-            ) from exc
+            ) from None
         # DART normally returns JSON, but on maintenance / gateway errors it
         # can hand back a 200 with an HTML page or an empty body.
         try:
