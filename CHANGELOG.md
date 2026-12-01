@@ -2,6 +2,68 @@
 
 ## [Unreleased]
 
+### Fixed (RSS date parsing, 2026-10-23)
+
+- Reject overflowing numeric timezone hours/minutes before parsing or recovering
+  colon offsets. A publisher date such as `+99:00` no longer aborts the entire
+  news query, and `+0999` is not silently normalized. Invalid values use the
+  existing UTC fallback; valid bare/colon offsets and the public schema remain.
+
+### Fixed (internal watchlist polling, 2026-10-22)
+
+- Drain backlogs above 200 receipts without evicting deduplication records still
+  covered by the pending date window. Persist the first-poll window across gaps,
+  keep a bounded recent ledger, and prune older dated records only after the
+  checkpoint advances. Capacity exhaustion stops new deliveries without eviction.
+- Internal polling fetches complete DART pages within a 20-page budget; missing
+  metadata, changing totals, malformed rows, duplicate receipts, failed/empty
+  intermediate pages and budget exhaustion leave the window pending. The public
+  MCP single-page contract is unchanged.
+- Save successful deliveries individually during operator polling. Isolate send
+  exceptions and cap attempts, including failures, at five per company per poll.
+  Provider success followed by a crash before storage can still cause a retry;
+  this is not an exactly-once delivery guarantee. Polling remains off by default.
+
+### Fixed (billing follow-up, 2026-10-19)
+
+- Queue the first license email after incomplete subscription state; preserve
+  higher valid plans when older lower subscriptions are canceled.
+- Charge usage and enforce current grants, effective tier and remaining quota
+  atomically. Monthly UTC anniversaries retain their original day across short
+  months and leap years, including lifetime plans; event retries and plan changes
+  do not refill counters. Preserve existing counters until an eligible request
+  enters its next usage window. No database migration is required.
+- Order pending email retries fairly, apply bounded exponential backoff, and
+  recheck eligibility while claiming. Worker suite: 34 tests passed.
+
+### Fixed (Polar billing Worker, 2026-10-19)
+
+- Retired Lemon Squeezy HTTP endpoint returns 410 and cannot issue licenses,
+  even if historical secret slots remain in Cloudflare. The legacy module is
+  retained as a reference and is not routed by the active Worker.
+
+- Apply subscription state, license changes and event completion in one D1
+  transaction. A failed write remains retryable; simultaneous deliveries keep
+  one canonical key. Older events cannot overwrite newer subscription state.
+- Preserve remaining access for scheduled cancellations; enforce cancellation,
+  trial and already-paid arrears deadlines. Incomplete subscriptions cannot
+  issue a paid license, and ending an old subscription cannot revoke another
+  valid subscription or a lifetime license. Routine renewals remain event-led.
+- Persist email delivery separately with a lease and Resend idempotency key.
+  Retry pending deliveries every 15 minutes; omit recipient/license data from
+  delivery logs. No historical transactions or emails are replayed by migration.
+- Add a Node 22 billing-worker CI job and regression tests. The paused hosted
+  MCP/cache service and the internal watchlist flag remain unchanged.
+
+### Fixed (watchlist delivery backlog, 2026-10-19)
+
+- A company reaching the per-poll alert cap now keeps the previous fetch
+  checkpoint until the remaining material filings are delivered. Previously
+  the checkpoint advanced even with capped alerts pending, so older filings
+  could fall outside the next fetch window. A date-filtered regression covers
+  a later poll after saving and reloading the watchlist. Watchlist polling
+  remains an internal feature disabled by default. Full Python suite: 419 passed.
+
 ### Removed (dead payment code, 2026-10-18)
 
 - **Lemon Squeezy Python module.** Deleted `koreanpulse.billing`

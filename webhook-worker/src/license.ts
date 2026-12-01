@@ -16,6 +16,8 @@
  */
 
 import type { D1Database } from "@cloudflare/workers-types";
+import { effectivePlanSql, validLicenseSql } from './entitlements';
+import { monthlyWindowStart, timestamp } from './usage-window';
 
 export type Plan =
   | "solo"
@@ -51,7 +53,7 @@ export interface LicenseCheckResult {
 }
 
 /**
- * Plan call limit (soft, per month). -1 = unlimited.
+ * Plan call limit per monthly usage window. -1 = unlimited.
  * Active tiers: solo / analyst / desk. Deprecated aliases mirror Solo
  * limits so historical rows resolve sensibly.
  */
@@ -125,80 +127,6 @@ export async function findByEmail(db: D1Database, email: string): Promise<Licens
   return row ? rowToLicense(row) : null;
 }
 
-export async function nextLifetimeSeq(db: D1Database): Promise<number> {
-  const row = await db
-    .prepare(
-      `SELECT COALESCE(MAX(deal_seq), 0) AS max_seq
-         FROM licenses
-        WHERE is_lifetime = 1`,
-    )
-    .first<{ max_seq: number }>();
-  return (row?.max_seq ?? 0) + 1;
-}
-
-export async function upsertLicense(db: D1Database, lic: License): Promise<void> {
-  const metaJson = JSON.stringify(lic.metadata);
-  const isLifetime = lic.is_lifetime ? 1 : 0;
-  const dealSeq = lic.deal_seq;
-  await db
-    .prepare(
-      `INSERT INTO licenses (
-          key, plan, customer_email, active, created_at,
-          period_calls, period_started_at, metadata,
-          is_lifetime, deal_seq, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET
-          plan              = excluded.plan,
-          customer_email    = excluded.customer_email,
-          active            = excluded.active,
-          period_calls      = excluded.period_calls,
-          period_started_at = excluded.period_started_at,
-          metadata          = excluded.metadata,
-          is_lifetime       = excluded.is_lifetime,
-          deal_seq          = excluded.deal_seq,
-          updated_at        = excluded.updated_at`,
-    )
-    .bind(
-      lic.key,
-      lic.plan,
-      lic.customer_email,
-      lic.active ? 1 : 0,
-      lic.created_at,
-      lic.period_calls,
-      lic.period_started_at,
-      metaJson,
-      isLifetime,
-      dealSeq,
-      new Date().toISOString(),
-    )
-    .run();
-}
-
-/**
- * Atomic counter bump. Returns the new period_calls value.
- * Throws if the key is unknown.
- */
-export async function incrementUsage(
-  db: D1Database,
-  key: string,
-  n: number = 1,
-): Promise<number> {
-  const result = await db
-    .prepare(
-      `UPDATE licenses
-          SET period_calls = period_calls + ?,
-              updated_at = ?
-        WHERE key = ?
-       RETURNING period_calls`,
-    )
-    .bind(n, new Date().toISOString(), key)
-    .first<{ period_calls: number }>();
-  if (!result) {
-    throw new Error(`license key not found: ${key.slice(0, 8)}…`);
-  }
-  return result.period_calls;
-}
-
 /**
  * Validate + charge in one call. Mirrors the Python
  * `validate_license_or_raise` semantics but returns a result object
@@ -212,69 +140,47 @@ export async function validateAndCharge(
   if (!licenseKey || !licenseKey.trim()) {
     return { ok: false, code: "missing", reason: "missing license key" };
   }
-  const lic = await getByKey(db, licenseKey.trim());
+  if (!Number.isSafeInteger(costUnits) || costUnits < 1) {
+    return { ok: false, code: 'invalid', reason: 'invalid cost units' };
+  }
+  const key = licenseKey.trim();
+  const lic = await getByKey(db, key);
   if (!lic) {
     return { ok: false, code: "invalid", reason: "invalid license key" };
   }
-  if (!lic.active) {
-    return {
-      ok: false,
-      code: "inactive",
-      reason: `license inactive (plan=${lic.plan})`,
-    };
+  const now = Date.now();
+  const savedAnchor = lic.metadata.quota_anchor_ms;
+  const anchor = typeof savedAnchor === 'number' && Number.isFinite(savedAnchor)
+    ? savedAnchor : timestamp(lic.period_started_at);
+  if (anchor === null || !Number.isFinite(new Date(anchor).getTime())) {
+    return { ok: false, code: 'invalid', reason: 'invalid usage period anchor' };
   }
-  const monthly = PLAN_CALLS_PER_MONTH[lic.plan];
-  if (monthly !== -1 && lic.period_calls + costUnits > monthly) {
-    return {
-      ok: false,
-      code: "quota_exceeded",
-      reason: `quota exceeded for plan=${lic.plan} (${lic.period_calls}/${monthly})`,
-    };
-  }
-  const newTotal = await incrementUsage(db, lic.key, costUnits);
-  return {
-    ok: true,
-    plan: lic.plan,
-    period_calls: newTotal,
-  };
-}
-
-/**
- * Idempotency check — returns true if this webhook_id is new (first
- * time we've seen it). Insert is atomic; concurrent dupes lose the
- * insert race and return false.
- */
-export async function markEventSeen(
-  db: D1Database,
-  webhookId: string,
-  eventName: string,
-  result: { license_key?: string; action?: string; note?: string } = {},
-): Promise<boolean> {
-  if (!webhookId) return true; // no idempotency key — treat as new
-  try {
-    await db
-      .prepare(
-        `INSERT INTO webhook_events (webhook_id, event_name, license_key, action, note)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        webhookId,
-        eventName,
-        result.license_key ?? null,
-        result.action ?? null,
-        result.note ?? null,
-      )
-      .run();
-    return true;
-  } catch (exc) {
-    // UNIQUE constraint failure = duplicate. Any other error: rethrow so
-    // the handler returns 500 and LS retries.
-    const message = exc instanceof Error ? exc.message : String(exc);
-    if (message.includes("UNIQUE") || message.includes("duplicate")) {
-      return false;
-    }
-    throw exc;
-  }
+  const windowStart = monthlyWindowStart(anchor, now);
+  // The anchor is immutable. SQL inspects the current row (not the earlier read)
+  // for rollover, eligibility, effective tier and the last available quota unit.
+  const reset = `(julianday(period_started_at)-2440587.5)*86400000 < ${windowStart}-0.5`;
+  const used = `(CASE WHEN ${reset} THEN 0 ELSE period_calls END)`;
+  const plan = effectivePlanSql(now);
+  const limit = `(CASE (${plan}) ${Object.entries(PLAN_CALLS_PER_MONTH).map(([name,value])=>
+    `WHEN '${name}' THEN ${value===-1?Number.MAX_SAFE_INTEGER:value}`).join(' ')} ELSE 0 END)`;
+  const validMetadata = `CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END`;
+  const charged = await db.prepare(`UPDATE licenses SET
+      period_calls=${used}+?, plan=${plan},
+      period_started_at=CASE WHEN ${reset} THEN ? ELSE period_started_at END,
+      metadata=json_set(${validMetadata},'$.quota_anchor_ms',CASE
+        WHEN json_type(${validMetadata},'$.quota_anchor_ms') IN ('integer','real')
+        THEN json_extract(${validMetadata},'$.quota_anchor_ms') ELSE ? END),updated_at=?
+    WHERE key=? AND ${validLicenseSql(now)} AND ${used}+?<=${limit}
+    RETURNING plan,period_calls`)
+    .bind(costUnits,new Date(windowStart).toISOString(),anchor,new Date(now).toISOString(),key,costUnits)
+    .first<{ plan: Plan; period_calls: number }>();
+  if (charged) return { ok: true, plan: charged.plan, period_calls: charged.period_calls };
+  const current = await db.prepare(`SELECT ${validLicenseSql(now)} AS eligible FROM licenses WHERE key=?`)
+    .bind(key).first<{ eligible: number }>();
+  if (!current) return { ok: false, code: 'invalid', reason: 'invalid license key' };
+  return current.eligible
+    ? { ok: false, code: 'quota_exceeded', reason: 'monthly quota exceeded' }
+    : { ok: false, code: 'inactive', reason: 'license inactive or subscription period ended' };
 }
 
 /**

@@ -257,20 +257,19 @@ FastMCP wire-up. Registers seven tools, holds the singleton `_cache` /
 Replaces the Python `koreanpulse-webhook` FastAPI app + Postgres store.
 Modules:
 
-- `src/license.ts` — D1 query helpers (`getByKey`, `findByEmail`,
-  `nextLifetimeSeq`, `upsertLicense`, `incrementUsage`,
-  `validateAndCharge`, `markEventSeen`, `issueLicenseKey`).
+- `src/license.ts` — license reads, atomic quota validation/charging and
+  key generation (`getByKey`, `findByEmail`, `validateAndCharge`,
+  `issueLicenseKey`). Subscription and event writes use `polar-billing.ts`.
 - `src/polar.ts` — **active billing handler.** Standard Webhooks
   signature verify, subscription event dispatch (`subscription.created
   / .active / .updated / .canceled / .revoked`), product_id → plan
   resolution, RESEND license-email delivery, idempotency via D1.
-- `src/lemonsqueezy.ts` — historical LS handler. HMAC-SHA256 verify,
-  7-event dispatcher. **Not in use** (LS store application declined
-  2026-05-06); retained only as a reference implementation. Returns
-  no-op when no LS variant secrets are configured.
+- The unused `src/lemonsqueezy.ts` handler and its isolated write helpers
+  were removed locally on 2026-10-21. Prior implementation remains in Git
+  history. Polar is the sole billing provider.
 - `src/index.ts` — fetch handler for `/health`, `/webhook/polar`
-  (active), `/webhook/lemonsqueezy` (no-op when LS secrets unset),
-  `/v1/validate`.
+  (active), `/webhook/lemonsqueezy` (always 410), `/v1/validate` and
+  `/v1/signup`, plus the pending-mail scheduled handler.
 
 D1 schema in `webhook-worker/migrations/0001_licenses.sql` — two tables:
 

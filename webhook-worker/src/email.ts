@@ -18,6 +18,7 @@ export interface EmailEnv {
 }
 
 export interface LicenseEmailPayload {
+  delivery_id?: string;
   to: string;
   license_key: string;
   // Active tiers are solo / analyst / desk. Deprecated aliases (free /
@@ -56,7 +57,7 @@ Your license key (${planLabel}):
 
     ${p.license_key}
 
-Keep this key private. It unlocks the two paid MCP tools:
+Keep this key private. It identifies your license for the two paid MCP tools:
 
   • monitor_activist_investors — Korean activist filer match
     (KCGI, Align Partners, Truston, Anda, Cha, VIP, Life, Platform,
@@ -73,45 +74,34 @@ keep working without a key.
 
 ──── How to use the key ────
 
-1) ChatGPT / Claude.ai (hosted, no install)
+Hosted access is currently paused, including hosted translation cache.
+The default local installation does not activate these paid tools with
+this key. Contact support about access or an existing subscription;
+this email does not announce a restart.
 
-   Add https://mcp.koreanpulse.dev/mcp as a custom connector once.
-   When asking a paid-tool question, include the key in your prompt:
-
-     "Run monitor_activist_investors on Samsung Electronics with
-      license_key=${p.license_key.slice(0, 12)}…"
-
-2) Claude Desktop / Cursor (stdio install)
+Local installation for the free tools (your own API keys)
 
    pip install koreanpulse, then add to claude_desktop_config.json:
 
      "koreanpulse": {
        "command": "koreanpulse",
        "env": {
-         "KOREANPULSE_LICENSE_KEY": "${p.license_key}",
+         "KOREANPULSE_CACHE_MODE": "local",
          "DART_API_KEY":   "<your DART API key>",
          "OPENAI_API_KEY": "<your OpenAI API key, only if KOREANPULSE_CACHE_MODE=local>"
        }
      }
 
-3) OpenAI Responses API (developer)
-
-     client.responses.create(
-       model="gpt-5",
-       tools=[{"type": "mcp", "server_url": "https://mcp.koreanpulse.dev/mcp"}],
-       input="... license_key=${p.license_key.slice(0, 12)}… ..."
-     )
-
 ──── Quota ────
 
   ${planLabel}:  ${quota}
 
-──── Q3 2026 ship targets ────
+──── Availability ────
 
-Watchlist polling + Discord/Telegram/Slack alert dispatch + per-tier
-seat enforcement. Until then queries are the only runtime-enforced
-limit; watchlist counts and alert-channel limits are paper limits and
-won't trigger billing changes.
+Watchlist polling and hosted access are paused. This license email does
+not enable polling, alert dispatch or additional seats. Queries are the
+runtime-enforced limit; other published limits do not imply those
+features are currently available.
 
 ──── Disclaimer ────
 
@@ -135,12 +125,12 @@ export async function sendLicenseEmail(
   const from = (env.RESEND_FROM ?? "").trim();
   if (!apiKey || !from) {
     console.warn(
-      `[email] RESEND_API_KEY or RESEND_FROM not configured — skipping license email to ${payload.to} (license=${payload.license_key.slice(0, 12)}…)`,
+      '[email] delivery not configured',
     );
     return { ok: false, skipped: true };
   }
   if (!payload.to || !payload.to.includes("@")) {
-    console.warn(`[email] invalid recipient "${payload.to}" — skipping`);
+    console.warn('[email] invalid recipient');
     return { ok: false, skipped: true, error: "invalid recipient" };
   }
 
@@ -161,27 +151,27 @@ export async function sendLicenseEmail(
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
+      signal: AbortSignal.timeout(15000),
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
+        ...(payload.delivery_id ? { 'Idempotency-Key': payload.delivery_id } : {}),
       },
       body: JSON.stringify(resendBody),
     });
     if (!res.ok) {
-      const txt = await res.text().catch(() => "");
       console.warn(
-        `[email] Resend POST failed: ${res.status} ${res.statusText} body=${txt.slice(0, 200)}`,
+        `[email] Resend POST failed: ${res.status}`,
       );
       return { ok: false, error: `${res.status} ${res.statusText}` };
     }
     const json = (await res.json().catch(() => ({}))) as { id?: string };
     console.log(
-      `[email] license email sent: id=${json.id ?? "?"} to=${payload.to} plan=${payload.plan}`,
+      '[email] license email sent',
     );
     return { ok: true, id: json.id };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[email] Resend POST threw: ${msg}`);
-    return { ok: false, error: msg };
+  } catch {
+    console.warn('[email] delivery request failed');
+    return { ok: false, error: 'delivery_request_failed' };
   }
 }

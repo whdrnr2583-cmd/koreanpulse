@@ -1,22 +1,19 @@
 # koreanpulse-webhook — Cloudflare Worker that handles
-#   1. Lemon Squeezy billing webhook (POST /webhook/lemonsqueezy)
-#      — HMAC-SHA256 signature verification, idempotent on meta.webhook_id,
-#      issues / upgrades / deactivates licenses in D1.
+#   1. Polar billing webhook (POST /webhook/polar)
+#      — signature verification and atomic subscription, license and event writes.
+#      POST /webhook/lemonsqueezy is retired and always returns 410.
 #   2. License validation for koreanpulse-cache (POST /v1/validate)
 #      — Worker-to-Worker HMAC, charges 1 cost unit per call.
 #
 # Replaces the previous Lightsail FastAPI deployment. Whole stack now
 # 100% Cloudflare.
 #
-# Free tier budget:
-#   Workers:  ~100 req/day (LS webhook ~1/sale + cache validates / 60s)  → 100K/day cap
-#   D1:       ~50 reads + ~5 writes/day                                  → 5M reads / 100K writes/day cap
-#
-# Several orders of magnitude headroom.
-
 name = "koreanpulse-webhook"
 main = "src/index.ts"
 compatibility_date = "2025-04-01"
+
+[triggers]
+crons = ["*/15 * * * *"]
 
 # D1 binding — license store (Postgres replacement)
 # Create with:
@@ -42,18 +39,4 @@ VALIDATE_CACHE_TTL_SECONDS = "60"
 #   SIGNUP_SHARED_SECRET            — shared with the Vercel env var SIGNUP_INGEST_SECRET
 #   ── Shared ─────────────────────────────────────────────────────────────
 #   KOREANPULSE_CACHE_SHARED_SECRET — same value as in cache-worker
-#   ── Lemon Squeezy (NOT IN USE — store application declined 2026-05-06;
-#       Polar is sole MoR. Slots below are documented only because the
-#       handler code is still in the repo as a historical reference. Do
-#       NOT set in production — Polar is the only billing provider) ────
-#   LEMONSQUEEZY_WEBHOOK_SECRET     — HMAC secret from LS dashboard
-#   LEMONSQUEEZY_VARIANT_SOLO       — variant ID for Cloud Solo $29/mo
-#   LEMONSQUEEZY_VARIANT_ANALYST    — variant ID for Cloud Analyst $79/mo
-#   LEMONSQUEEZY_VARIANT_DESK       — variant ID for Cloud Desk $249/mo
-#   LEMONSQUEEZY_VARIANT_LIFETIME   — variant ID for Design Partner Lifetime
-#                                     ($299, 20 seats max — NOT public)
-#   ── Deprecated / back-compat (leave unset in production) ──────────────
-#   LEMONSQUEEZY_VARIANT_PRO         — historical $19/mo SKU
-#   LEMONSQUEEZY_VARIANT_STARTER     — historical
-#   LEMONSQUEEZY_VARIANT_INDIE       — historical
-#   LEMONSQUEEZY_VARIANT_ENTERPRISE  — historical
+# Historical LS secret slots are unused. Do not configure them for new installs.

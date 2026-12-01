@@ -3,7 +3,8 @@
  *
  * Endpoints:
  *   GET  /health                     → liveness
- *   POST /webhook/lemonsqueezy       → LS billing webhook
+ *   POST /webhook/polar             → Polar billing webhook
+ *   POST /webhook/lemonsqueezy       → retired provider (410)
  *   POST /v1/validate                → license validate (Worker-to-Worker)
  *   POST /v1/signup                  → durable waitlist signup (from Vercel landing)
  *
@@ -13,14 +14,20 @@
  *   D1 (this) replaces Postgres.
  */
 
-import { handleEvent, verifyLsSignature, type Env as LsEnv } from "./lemonsqueezy";
 import { handlePolarEvent, verifyPolarSignature, type PolarEnv } from "./polar";
 import { validateAndCharge } from "./license";
 import { handleSignup, type SignupEnv } from "./signup";
+import { deliverPendingPolarEmails } from './polar-billing';
 
-export type Env = LsEnv & PolarEnv & SignupEnv;
+export type Env = PolarEnv & SignupEnv & {
+  KOREANPULSE_CACHE_SHARED_SECRET: string;
+  VALIDATE_CACHE_TTL_SECONDS?: string;
+};
 
 export default {
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    await deliverPendingPolarEmails(env);
+  },
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
@@ -33,7 +40,7 @@ export default {
     }
 
     if (url.pathname === "/webhook/lemonsqueezy") {
-      return await handleLemonSqueezy(request, env);
+      return json({ error: 'billing provider retired' }, 410);
     }
 
     if (url.pathname === "/webhook/polar") {
@@ -96,51 +103,12 @@ async function handlePolar(request: Request, env: Env): Promise<Response> {
 
   try {
     const result = await handlePolarEvent(env, payload, webhookId);
-    return json(result, 200);
+    if (result.ok) await deliverPendingPolarEmails(env);
+    // Configuration/payload errors must not be acknowledged as successfully applied.
+    return json(result, result.ok ? 200 : 503);
   } catch (exc) {
     const message = exc instanceof Error ? exc.message : String(exc);
     console.error("handlePolarEvent failed", { message });
-    return json({ ok: false, action: "error", message }, 500);
-  }
-}
-
-async function handleLemonSqueezy(request: Request, env: Env): Promise<Response> {
-  const secret = (env.LEMONSQUEEZY_WEBHOOK_SECRET ?? "").trim();
-  if (!secret) {
-    console.error("LEMONSQUEEZY_WEBHOOK_SECRET not set");
-    return json({ error: "server not configured" }, 500);
-  }
-
-  const signature =
-    request.headers.get("x-signature") ||
-    request.headers.get("X-Signature") ||
-    "";
-  const body = await request.text();
-
-  const ok = await verifyLsSignature(body, signature, secret);
-  if (!ok) {
-    console.warn("rejected webhook with bad signature");
-    return json({ error: "invalid signature" }, 401);
-  }
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(body);
-  } catch (exc) {
-    const message = exc instanceof Error ? exc.message : String(exc);
-    return json({ error: `invalid JSON: ${message}` }, 400);
-  }
-
-  try {
-    const result = await handleEvent(env, payload);
-    // Always 200 unless we want LS to retry. Failures surface in body.
-    return json(result, 200);
-  } catch (exc) {
-    const message = exc instanceof Error ? exc.message : String(exc);
-    console.error("handleEvent failed", { message });
-    // 500 lets LS retry — only return this on genuine infra problems
-    // (D1 down). Application-level errors come back as ok:false in body
-    // from handleEvent itself.
     return json({ ok: false, action: "error", message }, 500);
   }
 }

@@ -250,7 +250,7 @@ Billing runs on the [`webhook-worker/`](webhook-worker/README.md) Cloudflare Wor
 
 **Active provider: Polar** ([polar.sh](https://polar.sh)) — Merchant of Record since 2026-05-06. Handles VAT / sales tax / refunds / chargebacks for all subscriptions. License keys are emailed automatically on `subscription.created` via the webhook worker.
 
-**Lemon Squeezy: removed.** Their store application was declined on 2026-05-06; we did not appeal. No LS variant secrets are configured in production and no LS webhook deliveries are accepted. The Python LS handler (`koreanpulse.billing`) and the `koreanpulse-webhook` entry point were removed from the repository on 2026-10-18. The `webhook-worker` route `/webhook/lemonsqueezy` is a no-op and goes away at the next worker deploy — Polar is the sole billing provider.
+**Lemon Squeezy: retired.** The store application was declined on 2026-05-06. The Python LS handler (`koreanpulse.billing`) and Python `koreanpulse-webhook` entry point were removed on 2026-10-18. The Worker route `/webhook/lemonsqueezy` returns **410** before processing events, including when historical secret slots remain (2026-10-19 deployment check). The unused TypeScript handler and its write helpers were removed locally on 2026-10-21; this cleanup has not been deployed. Polar is the sole billing provider.
 
 See [`webhook-worker/README.md`](webhook-worker/README.md) for the full deploy + secrets walkthrough; the short version:
 

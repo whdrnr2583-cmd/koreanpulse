@@ -225,6 +225,34 @@ class TestPollWatchlist:
         )
         assert len(res2.delivered) == 3
 
+    async def test_capped_old_filings_survive_a_later_poll_and_state_reload(self, tmp_path):
+        wl = make_watchlist(last_checked="2026-07-15")
+        sender = Sender()
+        flood = [
+            make_filing(f"old-{i}", filed_at="2026-07-15", red_flags=["rehabilitation"])
+            for i in range(MAX_ALERTS_PER_COMPANY + 3)
+        ]
+
+        async def fetch_window(*, corp_code, bgn_de, end_de):
+            return [f for f in flood if bgn_de <= f.filed_at.date() <= end_de]
+
+        first = await poll_watchlist(
+            wl, today=date(2026, 7, 17), fetch=fetch_window, send=sender,
+        )
+        assert len(first.delivered) == MAX_ALERTS_PER_COMPANY
+        assert not first.checkpoint_advanced
+        assert wl.last_checked == "2026-07-15"
+        state = tmp_path / "watchlists.json"
+        save_watchlists([wl], state)
+        restored = load_watchlists(state)[0]
+        second = await poll_watchlist(
+            restored, today=date(2026, 7, 20), fetch=fetch_window, send=sender,
+        )
+        assert len(second.delivered) == 3
+        assert second.checkpoint_advanced
+        assert restored.last_checked == "2026-07-20"
+        assert len(sender.sent) == len(flood)
+
     async def test_disabled_watchlist_is_not_polled(self):
         wl = make_watchlist(enabled=False)
         sender = Sender()

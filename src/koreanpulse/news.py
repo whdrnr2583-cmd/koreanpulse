@@ -170,12 +170,17 @@ _TZ_OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2})\s*$")
 def _parse_pub_date(value: str) -> datetime:
     if not value:
         return datetime.now(timezone.utc)
+    match = _TZ_OFFSET_RE.search(value)
+    # The stdlib accepts overflowing minutes (+0999), and our colon-offset
+    # recovery otherwise raises for offsets of 24 hours or more. Treat both
+    # as malformed dates using the existing UTC fallback, not a query failure.
+    if match and (int(match[2]) > 23 or int(match[3]) > 59):
+        return datetime.now(timezone.utc)
     try:
         dt = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return datetime.now(timezone.utc)
     if dt.tzinfo is None:
-        match = _TZ_OFFSET_RE.search(value)
         if match:
             sign, hh, mm = match.groups()
             offset = timedelta(hours=int(hh), minutes=int(mm))

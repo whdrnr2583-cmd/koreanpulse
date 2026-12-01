@@ -159,7 +159,57 @@ def _coerce_optional_int(value: object) -> Optional[int]:
         return None
 
 
+@dataclass(frozen=True)
+class _FilingPage:
+    filings: list[Filing]
+    page_no: Optional[int]
+    total_count: Optional[int]
+    total_pages: Optional[int]
+    raw_count: int
+    valid_for_polling: bool = True
+
+
+def _page_integer(value: object) -> Optional[int]:
+    # Pagination is an integrity check, not best-effort display metadata.
+    if isinstance(value, bool) or not str(value).isascii() or not str(value).isdigit():
+        return None
+    return int(str(value))
+
+
+def _valid_polling_row(row: object) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get("report_nm"), str):
+        return False
+    if not row["report_nm"].strip():
+        return False
+    filed = row.get("rcept_dt")
+    if not isinstance(filed, str) or len(filed) != 8 or not filed.isascii():
+        return False
+    try:
+        datetime.strptime(filed, "%Y%m%d")
+    except ValueError:
+        return False
+    return True
+
+
 async def list_filings(
+    *,
+    corp_code: Optional[str] = None,
+    bgn_de: date | str,
+    end_de: date | str,
+    pblntf_ty: Optional[str] = None,
+    page_no: int = 1,
+    page_count: int = 100,
+    client: Optional[httpx.AsyncClient] = None,
+) -> list[Filing]:
+    """Public single-page MCP contract; malformed rows remain best-effort."""
+    page = await _list_filings_page(
+        corp_code=corp_code, bgn_de=bgn_de, end_de=end_de, pblntf_ty=pblntf_ty,
+        page_no=page_no, page_count=page_count, client=client,
+    )
+    return page.filings
+
+
+async def _list_filings_page(
     *,
     corp_code: Optional[str] = None,
     bgn_de: date | str,
@@ -168,7 +218,7 @@ async def list_filings(
     page_no: int = 1,
     page_count: int = 100,
     client: Optional[httpx.AsyncClient] = None,
-) -> list[Filing]:
+) -> _FilingPage:
     """Fetch DART filings list. Thin wrapper around `/list.json`.
 
     Args:
@@ -253,7 +303,7 @@ async def list_filings(
         raise DartError(f"DART {status}: {msg}")
 
     if status == "013":
-        return []
+        return _FilingPage([], page_no, 0, 0, 0)
 
     # `total_count` is DART's full match count for the query before our
     # `page_count`/`limit` truncation — surfaced on each row so a caller
@@ -263,8 +313,11 @@ async def list_filings(
     query_total_count = _coerce_optional_int(data.get("total_count"))
     fetched_at = datetime.now(timezone.utc)
 
+    rows = data.get("list", [])
+    if not isinstance(rows, list):
+        raise DartError("DART returned a non-list filing collection")
     filings: list[Filing] = []
-    for row in data.get("list", []):
+    for row in rows:
         # A single malformed row (non-dict, or missing the load-bearing
         # `rcept_no` that keys the receipt and DART URL) must not crash the
         # whole request — skip it and keep the good rows. `rcept_no` is
@@ -285,7 +338,66 @@ async def list_filings(
     # Post-process the fetched batch to link each correction re-filing back to
     # the original it amends (no extra DART call — data already in hand).
     _link_corrections(filings)
-    return filings
+    return _FilingPage(
+        filings, _page_integer(data.get("page_no")),
+        _page_integer(data.get("total_count")), _page_integer(data.get("total_page")),
+        len(rows), all(_valid_polling_row(row) for row in rows),
+    )
+
+
+async def list_all_filings(
+    *,
+    corp_code: str,
+    bgn_de: date | str,
+    end_de: date | str,
+    max_pages: int = 20,
+    client: Optional[httpx.AsyncClient] = None,
+) -> list[Filing]:
+    """Internal polling fetch: return a complete bounded window or raise.
+
+    Never let partial pages, skipped rows or a moving result set become a
+    successful checkpoint. The public single-page tool is unchanged.
+    """
+    if not isinstance(max_pages, int) or isinstance(max_pages, bool) or max_pages < 1:
+        raise ValueError("max_pages must be a positive integer")
+    owns_client = client is None
+    client = client or httpx.AsyncClient(timeout=30.0)
+    filings: list[Filing] = []
+    seen: set[str] = set()
+    expected_total = None
+    expected_pages = None
+    try:
+        for number in range(1, max_pages + 1):
+            page = await _list_filings_page(
+                corp_code=corp_code, bgn_de=bgn_de, end_de=end_de,
+                page_no=number, page_count=100, client=client,
+            )
+            if page.total_count is None or page.total_pages is None or page.page_no != number:
+                raise DartError("Incomplete DART pagination metadata")
+            if number == 1:
+                expected_total, expected_pages = page.total_count, page.total_pages
+                if expected_pages != (expected_total + 99) // 100:
+                    raise DartError("Inconsistent DART pagination totals")
+                if expected_pages > max_pages:
+                    raise DartError("DART polling page budget exceeded; window remains pending")
+            elif (page.total_count, page.total_pages) != (expected_total, expected_pages):
+                raise DartError("DART result set changed during pagination")
+            expected_rows = min(100, max(0, expected_total - (number - 1) * 100))
+            if (page.raw_count != expected_rows or len(page.filings) != page.raw_count
+                    or not page.valid_for_polling):
+                raise DartError("Incomplete DART page or unparseable filing rows")
+            for filing in page.filings:
+                if filing.corp_code != corp_code or filing.receipt_no in seen:
+                    raise DartError("DART page contains a duplicate or unexpected company")
+                seen.add(filing.receipt_no)
+                filings.append(filing)
+            if number >= expected_pages:
+                _link_corrections(filings)
+                return filings
+    finally:
+        if owns_client:
+            await client.aclose()
+    raise DartError("DART polling page budget exhausted; window remains pending")
 
 
 # ── Major shareholding reports (대량보유상황보고) ──────────────────────────

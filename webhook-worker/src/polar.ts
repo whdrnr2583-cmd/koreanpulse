@@ -27,15 +27,9 @@
  */
 
 import type { D1Database } from "@cloudflare/workers-types";
-import {
-  findByEmail,
-  issueLicenseKey,
-  markEventSeen,
-  upsertLicense,
-  type License,
-  type Plan,
-} from "./license";
-import { sendLicenseEmail, type EmailEnv } from "./email";
+import type { Plan } from "./license";
+import type { EmailEnv } from "./email";
+import { applyPolarSubscription } from "./polar-billing";
 
 export interface PolarEnv extends EmailEnv {
   DB: D1Database;
@@ -166,10 +160,6 @@ function extractProductId(data: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function extractStatus(data: Record<string, unknown>): string {
-  return String(data.status ?? "").trim();
-}
-
 function extractSelfDescription(
   data: Record<string, unknown>,
 ): string | undefined {
@@ -194,211 +184,13 @@ function extractSelfDescription(
 // ── Event dispatch ─────────────────────────────────────────────────────────
 
 export async function handlePolarEvent(
-  env: PolarEnv,
-  payload: any,
-  webhookId: string,
+  env: PolarEnv, payload: unknown, webhookId: string,
 ): Promise<HandlerResult> {
-  const eventType = String(payload?.type ?? "").trim();
-  const data = (payload?.data ?? {}) as Record<string, unknown>;
-  const email = extractEmail(data);
-  const productId = extractProductId(data);
-  const selfDescription = extractSelfDescription(data);
-
-  // Idempotency. Dedup by Polar's webhook-id header (each delivery has a
-  // unique id even on retry).
-  if (webhookId) {
-    const existing = await env.DB
-      .prepare("SELECT 1 FROM webhook_events WHERE webhook_id = ?")
-      .bind(webhookId)
-      .first();
-    if (existing) {
-      return {
-        ok: true,
-        action: "duplicate_ignored",
-        message: `already processed ${webhookId}`,
-      };
-    }
-  }
-
-  let result: HandlerResult;
-
-  switch (eventType) {
-    case "subscription.created":
-    case "subscription.active":
-      result = await onSubscriptionActive(env, { email, productId, data, selfDescription });
-      break;
-    case "subscription.updated":
-      result = await onSubscriptionUpdated(env, { email, productId, data });
-      break;
-    case "subscription.canceled":
-    case "subscription.revoked":
-      result = await onSubscriptionInactive(env, { email, data });
-      break;
-    default:
-      result = {
-        ok: true,
-        action: "ignored",
-        message: `no handler for type=${eventType}`,
-      };
-  }
-
-  if (webhookId && result.ok) {
-    await markEventSeen(env.DB, webhookId, eventType, {
-      license_key: result.license_key,
-      action: result.action,
-      note: result.message,
-    });
-  }
-
-  return result;
-}
-
-interface SubArgs {
-  email: string;
-  productId?: string;
-  data: Record<string, unknown>;
-  selfDescription?: string;
-}
-
-async function onSubscriptionActive(env: PolarEnv, a: SubArgs): Promise<HandlerResult> {
-  if (!a.email) return { ok: false, action: "error", message: "missing email" };
-  const plan = readProductMap(env).get(a.productId ?? "");
-  if (!plan) {
-    return {
-      ok: false,
-      action: "error",
-      message: `unknown product_id=${a.productId}; configure POLAR_PRODUCT_*`,
-    };
-  }
-
-  const existing = await findByEmail(env.DB, a.email);
-  const status = extractStatus(a.data);
-  const subId = String(a.data.id ?? "");
-
-  if (existing) {
-    const previousPlan = existing.plan;
-    existing.plan = plan;
-    existing.active = true;
-    existing.metadata = {
-      ...existing.metadata,
-      polar_subscription_id: subId,
-      polar_product_id: a.productId,
-      polar_status: status,
-      provider: "polar",
-    };
-    if (a.selfDescription) {
-      existing.metadata.self_description = a.selfDescription;
-    }
-    await upsertLicense(env.DB, existing);
-    // Re-email only if the plan changed (don't spam on every status flip).
-    if (previousPlan !== plan) {
-      await sendLicenseEmail(env, {
-        to: existing.customer_email,
-        license_key: existing.key,
-        plan,
-        is_lifetime: existing.is_lifetime,
-      });
-    }
-    return {
-      ok: true,
-      action: "upgraded",
-      license_key: existing.key,
-      message: `existing license upgraded to ${plan} (polar)`,
-    };
-  }
-
-  const now = new Date().toISOString();
-  const lic: License = {
-    key: issueLicenseKey(),
-    plan,
-    customer_email: a.email,
-    active: true,
-    created_at: now,
-    period_calls: 0,
-    period_started_at: now,
-    metadata: {
-      provider: "polar",
-      polar_subscription_id: subId,
-      polar_product_id: a.productId,
-      polar_status: status,
-      issued_via: "subscription.created",
-      ...(a.selfDescription ? { self_description: a.selfDescription } : {}),
-    },
-    is_lifetime: false,
-    deal_seq: null,
-    updated_at: now,
-  };
-  await upsertLicense(env.DB, lic);
-  // Fire-and-forget license-key email. Non-throwing — webhook ack stays
-  // ok=true even if Resend is down or unconfigured (D1 row is the source
-  // of truth; operator can replay manually).
-  await sendLicenseEmail(env, {
-    to: lic.customer_email,
-    license_key: lic.key,
-    plan,
-    is_lifetime: lic.is_lifetime,
+  if (!payload || typeof payload !== "object") return { ok: false, action: "error", message: "invalid event" };
+  const event = payload as { type?: unknown; timestamp?: unknown; data?: unknown };
+  const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : {};
+  return applyPolarSubscription(env, { type: String(event.type ?? ""), timestamp: event.timestamp, data }, webhookId, {
+    email: extractEmail(data), plan: readProductMap(env).get(extractProductId(data) ?? ""),
+    role: extractSelfDescription(data),
   });
-  return {
-    ok: true,
-    action: "issued",
-    license_key: lic.key,
-    message: `new ${plan} license issued for ${a.email} (polar)`,
-  };
-}
-
-async function onSubscriptionUpdated(
-  env: PolarEnv,
-  a: { email: string; productId?: string; data: Record<string, unknown> },
-): Promise<HandlerResult> {
-  if (!a.email) return { ok: false, action: "error", message: "missing email" };
-  const lic = await findByEmail(env.DB, a.email);
-  if (!lic) {
-    return await onSubscriptionActive(env, {
-      email: a.email,
-      productId: a.productId,
-      data: a.data,
-    });
-  }
-  const newPlan = a.productId ? readProductMap(env).get(a.productId) : undefined;
-  if (newPlan && newPlan !== lic.plan) lic.plan = newPlan;
-  const status = extractStatus(a.data);
-  // Polar sub statuses: active, canceled, past_due, unpaid, incomplete, trialing
-  lic.active = status === "active" || status === "trialing" || status === "past_due";
-  lic.metadata = { ...lic.metadata, polar_status: status, provider: "polar" };
-  await upsertLicense(env.DB, lic);
-  return {
-    ok: true,
-    action: "updated",
-    license_key: lic.key,
-    message: `license updated plan=${lic.plan} active=${lic.active} (polar)`,
-  };
-}
-
-async function onSubscriptionInactive(
-  env: PolarEnv,
-  a: { email: string; data: Record<string, unknown> },
-): Promise<HandlerResult> {
-  const lic = await findByEmail(env.DB, a.email);
-  if (!lic) return { ok: true, action: "noop", message: "no license to deactivate" };
-  if (lic.is_lifetime) {
-    return {
-      ok: true,
-      action: "noop",
-      license_key: lic.key,
-      message: "lifetime license preserved",
-    };
-  }
-  lic.active = false;
-  lic.metadata = {
-    ...lic.metadata,
-    polar_status: extractStatus(a.data) || "canceled",
-    provider: "polar",
-  };
-  await upsertLicense(env.DB, lic);
-  return {
-    ok: true,
-    action: "deactivated",
-    license_key: lic.key,
-    message: `license deactivated for ${a.email} (polar)`,
-  };
 }
