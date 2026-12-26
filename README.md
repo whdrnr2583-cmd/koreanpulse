@@ -5,6 +5,8 @@
 
 # koreanpulse
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-whdrnr2583-cmd-koreanpulse-bae7fee0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-whdrnr2583-cmd-koreanpulse-bae7fee0)
+
 Korean stock disclosures, activist filings & foreign-holder flows in English — for AI agents via MCP.
 
 **Korean stock market intelligence for AI assistants.** koreanpulse is an MCP server that connects ChatGPT / Claude / Cursor / FastMCP agents to Korean (KRX / KOSPI / KOSDAQ) equity data — track DART corporate disclosures as they are filed, monitor foreign investor holding changes and activist investor campaigns, and search classified Korean industry news, all in English. Data and intelligence only — not buy/sell recommendations.
